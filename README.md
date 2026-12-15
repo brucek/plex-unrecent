@@ -73,11 +73,25 @@ plex-unrecent
 Enter titles to build a queue. For each title, choose an explicitly numbered candidate. Commands are:
 
 ```text
-list          Show queue
+list [N]      Show the latest 10 movies added (or N), then pick any to queue
+cur           Show current queue
 remove N      Remove item N from queue
 done          Read/expand the selected records and show final summary
 quit          Exit without changes
 ```
+
+`list` sorts movies by Plex's added date, newest first, and marks any already
+queued. At its prompt, enter one or more numbers (`1 3 5`) to queue them, or press
+Enter to go back. Movies this tool has already backdated sort to the bottom.
+
+### Editions and multiple versions
+
+When a movie has several editions in Plex (for example `Apocalypse Now (1979)`
+with Final Cut and Redux), each is shown with its edition, such as
+`Apocalypse Now (1979) {Redux}`. The edition comes from Plex's edition title, or
+from an `{edition-...}` tag in the file path. If two movies share a title and year
+but have no edition, the file name is shown instead so they can still be told
+apart.
 
 The queue is de-duplicated by Plex metadata ID, so the same movie or series cannot be added twice. Nothing is stopped or modified until the final `Proceed? [y/N]` is answered `y`.
 

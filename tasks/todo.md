@@ -57,3 +57,12 @@ candidate query), with exit status 0.
 `ready-plex --timeout 15` completed successfully on the Unraid host against Plex's
 live HTTP 200 `MediaContainer` identity response. Persistent and active copies
 match SHA-256 `521f37fdd24d121b005c62a698df86c4951414d31a1ccdb0b00f4af4a13f9f71`.
+
+## Editions, latest list, current queue (2026-12-15)
+
+- [x] Show each movie's edition (Plex edition title, else `{edition-...}` in the path;
+      file name when same-title duplicates have neither).
+- [x] `list [N]` shows the latest 10 (or N) movies and can queue picks.
+- [x] Rename the queue view to "Show current queue" with the `cur` command.
+- [x] Offline tests for edition labels, latest ordering and queued markers.
+- [ ] Deploy to Monolith (persistent + active copies) and check `list` live.
