@@ -12,6 +12,7 @@ readonly READ_TIMEOUT_SECONDS=20
 readonly IDENTITY_URL="http://127.0.0.1:32400/identity"
 readonly IDENTITY_TIMEOUT_SECONDS=60
 readonly BACKDATE_SQL="strftime('%s','2000-01-01 00:00:00')"
+readonly DEFAULT_LATEST_COUNT=10
 
 PLEX_CONTAINER="${PLEX_UNRECENT_CONTAINER:-$DEFAULT_CONTAINER}"
 BACKUP_RETENTION="${PLEX_UNRECENT_BACKUPS:-5}"
@@ -30,6 +31,8 @@ declare -a CANDIDATE_TITLES=()
 declare -a CANDIDATE_YEARS=()
 declare -a CANDIDATE_TYPES=()
 declare -a CANDIDATE_LIBRARIES=()
+declare -a CANDIDATE_EDITIONS=()
+declare -a CANDIDATE_ADDED=()
 declare -a RANKED_MATCHES=()
 
 declare -a QUEUE_IDS=()
@@ -37,6 +40,7 @@ declare -a QUEUE_TITLES=()
 declare -a QUEUE_YEARS=()
 declare -a QUEUE_TYPES=()
 declare -a QUEUE_LIBRARIES=()
+declare -a QUEUE_EDITIONS=()
 
 declare -a EXPANDED_IDS=()
 declare -A SERIES_SEASON_COUNTS=()
@@ -82,7 +86,29 @@ display_year() {
 display_title() {
     local title="$1"
     local year="$2"
+    local edition="${3:-}"
     printf '%s (%s)' "$title" "$(display_year "$year")"
+    if [[ -n "$edition" ]]; then
+        printf ' {%s}' "$edition"
+    fi
+}
+
+candidate_label() {
+    local index="$1"
+    display_title "${CANDIDATE_TITLES[index]}" "${CANDIDATE_YEARS[index]}" "${CANDIDATE_EDITIONS[index]}"
+}
+
+queue_label() {
+    local index="$1"
+    display_title "${QUEUE_TITLES[index]}" "${QUEUE_YEARS[index]}" "${QUEUE_EDITIONS[index]}"
+}
+
+# Pull the {edition-...} tag out of a Plex movie file path, if it has one.
+edition_from_path() {
+    local path="$1"
+    if [[ "$path" =~ \{edition-([^}]+)\} ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
 }
 
 validate_configuration() {
@@ -126,14 +152,39 @@ readonly_query() {
     fi
 }
 
+metadata_has_column() {
+    local column="$1" count
+    count="$(readonly_query "SELECT COUNT(*) FROM pragma_table_info('metadata_items') WHERE name = '$column';")" \
+        || return 1
+    [[ "$count" == '1' ]]
+}
+
+clean_sql_text() {
+    printf "replace(replace(replace(%s, char(31), ' '), char(10), ' '), char(13), ' ')" "$1"
+}
+
 load_candidates() {
-    local sql rows id title year type library
+    local sql rows
+    local edition_sql="''"
+    if metadata_has_column edition_title; then
+        edition_sql="$(clean_sql_text "COALESCE(mi.edition_title, '')")"
+    fi
     sql="
 SELECT mi.id,
-       replace(replace(replace(mi.title, char(31), ' '), char(10), ' '), char(13), ' '),
+       $(clean_sql_text 'mi.title'),
        COALESCE(mi.year, ''),
        mi.metadata_type,
-       replace(replace(replace(COALESCE(ls.name, ''), char(31), ' '), char(10), ' '), char(13), ' ')
+       $(clean_sql_text "COALESCE(ls.name, '')"),
+       $edition_sql,
+       COALESCE(mi.added_at, 0),
+       CASE WHEN mi.metadata_type = 1 THEN
+           $(clean_sql_text "COALESCE((SELECT mp.file
+                         FROM media_items AS m
+                         JOIN media_parts AS mp ON mp.media_item_id = m.id
+                        WHERE m.metadata_item_id = mi.id
+                        ORDER BY m.id, mp.id
+                        LIMIT 1), '')")
+       ELSE '' END
   FROM metadata_items AS mi
   LEFT JOIN library_sections AS ls ON ls.id = mi.library_section_id
  WHERE mi.metadata_type IN (1, 2)
@@ -143,23 +194,58 @@ SELECT mi.id,
     if ! rows="$(readonly_query "$sql")"; then
         die 'Could not read Plex titles. Plex remains running and no changes were made.'
     fi
+    parse_candidate_rows "$rows"
+    ((${#CANDIDATE_IDS[@]} > 0)) || die 'No movie or series titles were found in Plex.'
+}
+
+# Fill the CANDIDATE_* arrays from query rows, then make sure movies that share a
+# title and year can be told apart: Plex's edition title first, then the
+# {edition-...} tag in the file name, and as a last resort the file name itself.
+parse_candidate_rows() {
+    local rows="$1" id title year type library edition added file index key
+    local -a files=()
+    local -A group_sizes=()
 
     CANDIDATE_IDS=()
     CANDIDATE_TITLES=()
     CANDIDATE_YEARS=()
     CANDIDATE_TYPES=()
     CANDIDATE_LIBRARIES=()
-    while IFS="$FIELD_SEPARATOR" read -r id title year type library || [[ -n "$id" ]]; do
+    CANDIDATE_EDITIONS=()
+    CANDIDATE_ADDED=()
+    while IFS="$FIELD_SEPARATOR" read -r id title year type library edition added file || [[ -n "$id" ]]; do
         [[ "$id" =~ ^[0-9]+$ ]] || continue
         [[ "$type" == '1' || "$type" == '2' ]] || continue
+        [[ "$added" =~ ^-?[0-9]+$ ]] || added=0
+        if [[ "$type" == '1' && -z "$edition" ]]; then
+            edition="$(edition_from_path "$file")"
+        fi
         CANDIDATE_IDS+=("$id")
         CANDIDATE_TITLES+=("$title")
         CANDIDATE_YEARS+=("$year")
         CANDIDATE_TYPES+=("$type")
         CANDIDATE_LIBRARIES+=("$library")
+        CANDIDATE_EDITIONS+=("$edition")
+        CANDIDATE_ADDED+=("$added")
+        files+=("$file")
     done <<< "$rows"
 
-    ((${#CANDIDATE_IDS[@]} > 0)) || die 'No movie or series titles were found in Plex.'
+    for index in "${!CANDIDATE_IDS[@]}"; do
+        [[ "${CANDIDATE_TYPES[index]}" == '1' ]] || continue
+        key="${CANDIDATE_TITLES[index],,}${FIELD_SEPARATOR}${CANDIDATE_YEARS[index]}${FIELD_SEPARATOR}${CANDIDATE_EDITIONS[index],,}"
+        group_sizes["$key"]=$(( ${group_sizes["$key"]:-0} + 1 ))
+    done
+    for index in "${!CANDIDATE_IDS[@]}"; do
+        [[ "${CANDIDATE_TYPES[index]}" == '1' ]] || continue
+        key="${CANDIDATE_TITLES[index],,}${FIELD_SEPARATOR}${CANDIDATE_YEARS[index]}${FIELD_SEPARATOR}${CANDIDATE_EDITIONS[index],,}"
+        if (( ${group_sizes["$key"]} > 1 )) && [[ -n "${files[index]}" ]]; then
+            if [[ -n "${CANDIDATE_EDITIONS[index]}" ]]; then
+                CANDIDATE_EDITIONS[index]="${CANDIDATE_EDITIONS[index]}, ${files[index]##*/}"
+            else
+                CANDIDATE_EDITIONS[index]="${files[index]##*/}"
+            fi
+        fi
+    done
 }
 
 normalize_title() {
@@ -276,7 +362,7 @@ show_matches() {
     for ((position = 0; position < ${#RANKED_MATCHES[@]} && position < maximum; position++)); do
         match="${RANKED_MATCHES[position]}"
         index="$(match_index "$match")"
-        title="$(display_title "${CANDIDATE_TITLES[index]}" "${CANDIDATE_YEARS[index]}")"
+        title="$(candidate_label "$index")"
         kind="$(item_kind "${CANDIDATE_TYPES[index]}")"
         library="${CANDIDATE_LIBRARIES[index]}"
         if [[ -n "$library" ]]; then
@@ -299,7 +385,7 @@ queue_add() {
     local index="$1" id
     id="${CANDIDATE_IDS[index]}"
     if queue_contains "$id"; then
-        warn "$(display_title "${CANDIDATE_TITLES[index]}" "${CANDIDATE_YEARS[index]}") is already in the queue."
+        warn "$(candidate_label "$index") is already in the queue."
         return 1
     fi
     QUEUE_IDS+=("$id")
@@ -307,6 +393,7 @@ queue_add() {
     QUEUE_YEARS+=("${CANDIDATE_YEARS[index]}")
     QUEUE_TYPES+=("${CANDIDATE_TYPES[index]}")
     QUEUE_LIBRARIES+=("${CANDIDATE_LIBRARIES[index]}")
+    QUEUE_EDITIONS+=("${CANDIDATE_EDITIONS[index]}")
 }
 
 show_queue() {
@@ -315,9 +402,9 @@ show_queue() {
         printf '\nQueue is empty.\n'
         return
     fi
-    printf '\nQueue:\n'
+    printf '\nCurrent queue:\n'
     for index in "${!QUEUE_IDS[@]}"; do
-        title="$(display_title "${QUEUE_TITLES[index]}" "${QUEUE_YEARS[index]}")"
+        title="$(queue_label "$index")"
         kind="$(item_kind "${QUEUE_TYPES[index]}")"
         printf '  %d. %-44s %s\n' "$((index + 1))" "$title" "$kind"
     done
@@ -334,13 +421,14 @@ queue_remove() {
         warn "There is no queue item $position."
         return 1
     fi
-    title="$(display_title "${QUEUE_TITLES[index]}" "${QUEUE_YEARS[index]}")"
-    unset 'QUEUE_IDS[index]' 'QUEUE_TITLES[index]' 'QUEUE_YEARS[index]' 'QUEUE_TYPES[index]' 'QUEUE_LIBRARIES[index]'
+    title="$(queue_label "$index")"
+    unset 'QUEUE_IDS[index]' 'QUEUE_TITLES[index]' 'QUEUE_YEARS[index]' 'QUEUE_TYPES[index]' 'QUEUE_LIBRARIES[index]' 'QUEUE_EDITIONS[index]'
     QUEUE_IDS=("${QUEUE_IDS[@]}")
     QUEUE_TITLES=("${QUEUE_TITLES[@]}")
     QUEUE_YEARS=("${QUEUE_YEARS[@]}")
     QUEUE_TYPES=("${QUEUE_TYPES[@]}")
     QUEUE_LIBRARIES=("${QUEUE_LIBRARIES[@]}")
+    QUEUE_EDITIONS=("${QUEUE_EDITIONS[@]}")
     printf 'Removed: %s\n' "$title"
 }
 
@@ -381,9 +469,64 @@ add_interactive_title() {
     fi
     if queue_add "$selected_index"; then
         printf '\nAdded:\n  %s [%s]\n' \
-            "$(display_title "${CANDIDATE_TITLES[selected_index]}" "${CANDIDATE_YEARS[selected_index]}")" \
+            "$(candidate_label "$selected_index")" \
             "$(item_kind "${CANDIDATE_TYPES[selected_index]}")"
     fi
+}
+
+# Print the candidate indexes of the most recently added movies, newest first.
+# Movies already backdated by this tool sort to the bottom and drop off.
+latest_movie_indexes() {
+    local count="$1" index
+    for index in "${!CANDIDATE_IDS[@]}"; do
+        [[ "${CANDIDATE_TYPES[index]}" == '1' ]] || continue
+        printf '%s %s\n' "${CANDIDATE_ADDED[index]}" "$index"
+    done | LC_ALL=C sort -k1,1nr -k2,2n | head -n "$count" | awk '{ print $2 }'
+}
+
+show_latest_movies() {
+    local count="${1:-$DEFAULT_LATEST_COUNT}" position index added_date marker choice
+    local -a latest=()
+    if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+        warn 'list expects a number of movies, for example: list 20'
+        return 1
+    fi
+    mapfile -t latest < <(latest_movie_indexes "$count")
+    if ((${#latest[@]} == 0)); then
+        printf '\nNo movies found.\n'
+        return
+    fi
+    printf '\nLatest %d movies (newest first):\n' "${#latest[@]}"
+    for position in "${!latest[@]}"; do
+        index="${latest[position]}"
+        added_date="$(date -d "@${CANDIDATE_ADDED[index]}" +%Y-%m-%d 2>/dev/null || printf '?')"
+        marker=''
+        queue_contains "${CANDIDATE_IDS[index]}" && marker='  (queued)'
+        printf '  %2d. %-44s added %s%s\n' "$((position + 1))" "$(candidate_label "$index")" "$added_date" "$marker"
+    done
+
+    while true; do
+        read -r -p "Add to queue [1-${#latest[@]}, several like 1 3 5, Enter=none]: " choice || return
+        [[ -z "$choice" ]] && return
+        if [[ "$choice" =~ ^[0-9[:space:]]+$ ]]; then
+            local valid=1 pick
+            for pick in $choice; do
+                if ! [[ "$pick" =~ ^[1-9][0-9]*$ ]] || ((pick > ${#latest[@]})); then
+                    valid=0
+                fi
+            done
+            if ((valid)); then
+                for pick in $choice; do
+                    index="${latest[pick - 1]}"
+                    if queue_add "$index"; then
+                        printf 'Added: %s\n' "$(candidate_label "$index")"
+                    fi
+                done
+                return
+            fi
+        fi
+        warn "Please enter numbers from 1 to ${#latest[@]}, or press Enter."
+    done
 }
 
 add_expanded_id() {
@@ -449,7 +592,7 @@ show_final_summary() {
         printf '  Movies:\n'
         for index in "${!QUEUE_IDS[@]}"; do
             [[ "${QUEUE_TYPES[index]}" == '1' ]] || continue
-            printf '    %s\n' "$(display_title "${QUEUE_TITLES[index]}" "${QUEUE_YEARS[index]}")"
+            printf '    %s\n' "$(queue_label "$index")"
         done
         printf '\n'
     fi
@@ -640,6 +783,7 @@ run_single() {
     QUEUE_YEARS=("${CANDIDATE_YEARS[selected_index]}")
     QUEUE_TYPES=("${CANDIDATE_TYPES[selected_index]}")
     QUEUE_LIBRARIES=("${CANDIDATE_LIBRARIES[selected_index]}")
+    QUEUE_EDITIONS=("${CANDIDATE_EDITIONS[selected_index]}")
     expand_queue
     show_final_summary
     if ! confirm_write; then
@@ -652,7 +796,8 @@ run_single() {
 run_interactive() {
     local input
     printf '\nEnter a movie/series title, or:\n'
-    printf '  list          Show queue\n'
+    printf '  list [N]      Show the latest %d movies added (or N) and pick any to queue\n' "$DEFAULT_LATEST_COUNT"
+    printf '  cur           Show current queue\n'
     printf '  remove N      Remove item N from queue\n'
     printf '  done          Apply changes\n'
     printf '  quit          Exit without changes\n\n'
@@ -663,7 +808,11 @@ run_interactive() {
             return
         }
         if [[ "$input" =~ ^remove[[:space:]]+(.+)$ ]]; then
-            queue_remove "${BASH_REMATCH[1]}"
+            queue_remove "${BASH_REMATCH[1]}" || true
+            continue
+        fi
+        if [[ "$input" =~ ^list([[:space:]]+(.*))?$ ]]; then
+            show_latest_movies "${BASH_REMATCH[2]:-$DEFAULT_LATEST_COUNT}" || true
             continue
         fi
         case "$input" in
@@ -671,7 +820,7 @@ run_interactive() {
                 printf 'No changes made.\n'
                 return
                 ;;
-            list)
+            cur)
                 show_queue
                 ;;
             done)

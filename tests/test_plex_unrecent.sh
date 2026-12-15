@@ -94,7 +94,34 @@ test_backup_retention() {
     rm -rf -- "$test_directory"
 }
 
+test_edition_labels() {
+    local F="$FIELD_SEPARATOR" rows
+    rows="$(printf '%s\n' \
+        "10${F}Apocalypse Now${F}1979${F}1${F}Movies${F}Final Cut${F}300${F}/media/movies/Apocalypse Now (1979) {edition-Final Cut}/a.mkv" \
+        "11${F}Apocalypse Now${F}1979${F}1${F}Movies${F}${F}200${F}/media/movies/Apocalypse Now (1979) {edition-Redux}/b.mkv" \
+        "12${F}Apocalypse Now${F}1979${F}1${F}Movies${F}${F}100${F}/media/movies/Apocalypse Now (1979)/Apocalypse Now (1979) Theatrical.mkv" \
+        "13${F}Heat${F}1995${F}1${F}Movies${F}${F}400${F}/media/movies/Heat (1995)/Heat (1995).mkv" \
+        "14${F}Heat${F}1995${F}1${F}Movies${F}${F}50${F}/media/movies/Heat (1995)/Heat (1995) 4K.mkv" \
+        "20${F}Scrubs${F}2001${F}2${F}TV${F}${F}500${F}")"
+    parse_candidate_rows "$rows"
+    assert_equal 'Apocalypse Now (1979) {Final Cut}' "$(candidate_label 0)" 'edition comes from Plex edition title'
+    assert_equal 'Apocalypse Now (1979) {Redux}' "$(candidate_label 1)" 'edition falls back to {edition-...} in the path'
+    assert_equal 'Apocalypse Now (1979)' "$(candidate_label 2)" 'unique untagged version keeps a plain label'
+    assert_equal 'Heat (1995) {Heat (1995).mkv}' "$(candidate_label 3)" 'untagged duplicates show their file name'
+    assert_equal 'Heat (1995) {Heat (1995) 4K.mkv}' "$(candidate_label 4)" 'untagged duplicates are distinguishable'
+    assert_equal 'Scrubs (2001)' "$(candidate_label 5)" 'series have no edition'
+
+    assert_equal '3 0 1' "$(latest_movie_indexes 3 | tr '\n' ' ' | sed 's/ $//')" 'latest list is movies only, newest first'
+    assert_equal '5' "$(latest_movie_indexes 10 | wc -l | tr -d ' ')" 'latest list stops at the number of movies'
+
+    QUEUE_IDS=(); QUEUE_TITLES=(); QUEUE_YEARS=(); QUEUE_TYPES=(); QUEUE_LIBRARIES=(); QUEUE_EDITIONS=()
+    queue_add 1 >/dev/null
+    assert_equal 'Apocalypse Now (1979) {Redux}' "$(queue_label 0)" 'queue keeps the edition'
+    assert_equal '1' "$(show_latest_movies 3 </dev/null 2>/dev/null | grep -c '(queued)')" 'latest list marks queued movies'
+}
+
 test_normalization_and_distance
+test_edition_labels
 test_fuzzy_ranking
 test_duplicate_queue_prevention
 test_series_descendant_expansion
