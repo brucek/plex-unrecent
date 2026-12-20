@@ -71,3 +71,16 @@ Deployed 2026-12-15 from b5ec059; both copies match SHA-256
 `ad2fa5e6fc5d11bd99e15914697eae4b9c0bd6a222d34dc1ad81fb735cd6d2ce`. Live read-only
 run showed Apocalypse Now as {Final Cut}, {Redux}, {Theatrical} and {4K}. Previous
 copy kept at `/boot/config/custom/bin/plex-unrecent.before-update-20261214-210403`.
+
+## Partial search, list loop, broken pipes, ? help (2026-12-20)
+
+- [x] Search finds part of a title (`water drops`), words in any order, an unfinished
+      last word, and typos in a partial title. Equal matches list the newest added first.
+- [x] `list` keeps asking for picks; an empty line returns to the main prompt.
+- [x] `?` prints the instructions again.
+- [x] No broken-pipe errors from `list` or from a search with no letters or numbers.
+- [x] Offline tests, plus read-only old/new comparison on Monolith.
+
+The pipe errors only show where SIGPIPE is ignored, so they don't appear over plain
+`ssh monolith '...'`. Reproduce with `trap '' PIPE` first: the old script printed 5321
+error lines for `?` and 2 for `list`; the new one prints none.

@@ -120,6 +120,70 @@ test_edition_labels() {
     assert_equal '1' "$(show_latest_movies 3 </dev/null 2>/dev/null | grep -c '(queued)')" 'latest list marks queued movies'
 }
 
+set_candidates() {
+    local title
+    CANDIDATE_IDS=(); CANDIDATE_TITLES=(); CANDIDATE_YEARS=(); CANDIDATE_TYPES=()
+    CANDIDATE_LIBRARIES=(); CANDIDATE_EDITIONS=(); CANDIDATE_ADDED=()
+    QUEUE_IDS=(); QUEUE_TITLES=(); QUEUE_YEARS=(); QUEUE_TYPES=(); QUEUE_LIBRARIES=(); QUEUE_EDITIONS=()
+    for title in "$@"; do
+        CANDIDATE_IDS+=("$((${#CANDIDATE_IDS[@]} + 1))")
+        CANDIDATE_TITLES+=("$title")
+        CANDIDATE_YEARS+=(2000)
+        CANDIDATE_TYPES+=(1)
+        CANDIDATE_LIBRARIES+=('Movies')
+        CANDIDATE_EDITIONS+=('')
+        CANDIDATE_ADDED+=("$((1000 + ${#CANDIDATE_IDS[@]}))")
+    done
+}
+
+top_match() {
+    rank_matches "$1"
+    printf '%s %s' "$(match_score "${RANKED_MATCHES[0]}")" "${CANDIDATE_TITLES[$(match_index "${RANKED_MATCHES[0]}")]}"
+}
+
+test_partial_search() {
+    local wanted='Water Drops on Burning Rocks'
+    set_candidates 'The Waterboy' 'The Waterdance' 'War Dogs' 'Paterson' "$wanted" '1883' 'Toy Story 3' "Schindler's List"
+    assert_equal "10 $wanted" "$(top_match 'water drops')" 'start of a title finds it'
+    assert_equal "10 $wanted" "$(top_match 'water dro')" 'unfinished last word finds the title'
+    assert_equal "15 $wanted" "$(top_match 'burning rocks')" 'phrase inside a title finds it'
+    assert_equal "20 $wanted" "$(top_match 'rocks water')" 'words in any order find the title'
+    assert_equal "25 $wanted" "$(top_match 'waterdrops')" 'missing space still finds the title'
+    assert_equal "30 $wanted" "$(top_match 'watr drops')" 'typo in a partial title still finds it'
+    assert_equal '15 Toy Story 3' "$(top_match '3')" 'single character matches a whole word only'
+    assert_equal "10 Schindler's List" "$(top_match 'schindlers')" 'apostrophes are ignored'
+    set_candidates 'Heat Wave' 'Heat' 'Heat Lightning'
+    assert_equal '0 Heat' "$(top_match 'heat')" 'exact title beats longer titles'
+    rank_matches heat
+    assert_equal 'Heat Lightning' "${CANDIDATE_TITLES[$(match_index "${RANKED_MATCHES[1]}")]}" 'equal matches list the newest added first'
+}
+
+test_large_library_pipes() {
+    local number output
+    local -a titles=()
+    for ((number = 1; number <= 20000; number++)); do
+        titles+=("A fairly long movie title number $number")
+    done
+    set_candidates "${titles[@]}"
+    output="$(latest_movie_indexes 3 2>&1)"
+    assert_equal $'19999\n19998\n19997' "$output" 'latest list has no broken pipe on a large library'
+    output="$(rank_matches '!!' 2>&1 || true)"
+    assert_equal '' "$output" 'empty search has no broken pipe on a large library'
+}
+
+test_interactive_commands() {
+    local output
+    set_candidates 'Alpha' 'Beta' 'Gamma'
+    output="$(printf '?\nquit\n' | run_interactive 2>&1)"
+    assert_equal '2' "$(grep -c 'Enter a movie/series title' <<< "$output")" '? prints the instructions again'
+    output="$(printf 'list\n1\n9\n2 3\n\ncur\nquit\n' | run_interactive 2>&1)"
+    assert_equal '3' "$(grep -c '^Added: ' <<< "$output")" 'list keeps adding until an empty line'
+    assert_equal '1' "$(grep -c 'Current queue' <<< "$output")" 'empty line in list returns to the main prompt'
+}
+
+test_partial_search
+test_large_library_pipes
+test_interactive_commands
 test_normalization_and_distance
 test_edition_labels
 test_fuzzy_ranking

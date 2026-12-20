@@ -13,6 +13,8 @@ readonly IDENTITY_URL="http://127.0.0.1:32400/identity"
 readonly IDENTITY_TIMEOUT_SECONDS=60
 readonly BACKDATE_SQL="strftime('%s','2000-01-01 00:00:00')"
 readonly DEFAULT_LATEST_COUNT=10
+readonly MAX_INTERACTIVE_SCORE=45
+readonly MAX_INTERACTIVE_MATCHES=10
 
 PLEX_CONTAINER="${PLEX_UNRECENT_CONTAINER:-$DEFAULT_CONTAINER}"
 BACKUP_RETENTION="${PLEX_UNRECENT_BACKUPS:-5}"
@@ -288,14 +290,21 @@ levenshtein_distance() {
     printf '%s\n' "${previous[target_length]}"
 }
 
+# Scores run from 0 (exact) to 100. Titles that contain the query score better than
+# whole-title edit distance alone would give them, so part of a title is enough:
+#   10 title starts with the query    15 query is a phrase inside the title
+#   20 every query word is in the title, in any order
+#   25 query matches ignoring spaces  30 every query word matches, allowing typos
+# The last query word may be unfinished. Equal scores list the newest added first.
 rank_matches() {
-    local query="$1" ranked_rows score index candidate_index
+    local query="$1" ranked_rows score age index candidate_index
 
     # Keep matching in one awk process. Running normalization and a Bash dynamic
     # programming loop once per Plex title is prohibitively slow for large libraries.
     if ! ranked_rows="$({
         for candidate_index in "${!CANDIDATE_IDS[@]}"; do
-            printf '%s%s%s\n' "$candidate_index" "$FIELD_SEPARATOR" "${CANDIDATE_TITLES[candidate_index]}"
+            printf '%s%s%s%s%s\n' "$candidate_index" "$FIELD_SEPARATOR" \
+                "${CANDIDATE_ADDED[candidate_index]:-0}" "$FIELD_SEPARATOR" "${CANDIDATE_TITLES[candidate_index]}"
         done
     } | awk -F "$FIELD_SEPARATOR" -v query="$query" '
 function normalize(value) {
@@ -324,25 +333,72 @@ function levenshtein(source, target,    source_length,target_length,i,j,cost,del
     }
     return previous[target_length]
 }
+# Lowercase words separated and surrounded by single spaces, without a leading article.
+function to_words(value) {
+    value = tolower(value)
+    sub(/^[[:space:][:punct:]]*(the|an|a)[[:space:][:punct:]]+/, "", value)
+    gsub(/\047/, "", value)
+    gsub(/[^[:alnum:]]+/, " ", value)
+    gsub(/^ +| +$/, "", value)
+    return " " value " "
+}
+function word_matches(word, is_last, title_words,    position, count, parts, allowed, gap) {
+    if (index(title_words, " " word " ")) return 1
+    if (is_last && length(word) > 1 && index(title_words, " " word)) return 1
+    if (length(word) < 4) return 0
+    allowed = (length(word) < 8) ? 1 : 2
+    count = split(title_words, parts, " ")
+    for (position = 1; position <= count; position++) {
+        gap = length(parts[position]) - length(word)
+        if (gap > allowed || gap < -allowed) continue
+        if (levenshtein(word, parts[position]) <= allowed) return 2
+    }
+    return 0
+}
+function partial_score(title_words, normalized_title,    position, matched, worst) {
+    # One-character queries must be a whole word, or they would match everything.
+    position = index(title_words, (length(normalized_query) > 1) ? query_prefix : query_words)
+    if (position == 1) return 10
+    if (position > 1) return 15
+    worst = 1
+    for (position = 1; position <= query_count; position++) {
+        matched = word_matches(query_parts[position], position == query_count, title_words)
+        if (matched == 0) { worst = 0; break }
+        if (matched > worst) worst = matched
+    }
+    if (worst == 1) return 20
+    if (length(normalized_query) >= 4 && index(normalized_title, normalized_query)) return 25
+    if (worst == 2) return 30
+    return 100
+}
 BEGIN {
     normalized_query = normalize(query)
-    if (normalized_query == "") exit 2
+    query_words = to_words(query)
+    query_prefix = substr(query_words, 1, length(query_words) - 1)
+    query_count = split(query_words, query_parts, " ")
 }
+# Keep reading when there is nothing to search for: exiting early would break the pipe.
+normalized_query == "" { next }
 {
-    normalized_title = normalize($2)
+    normalized_title = normalize($3)
     if (normalized_title == "") next
     longest = length(normalized_query)
     if (length(normalized_title) > longest) longest = length(normalized_title)
     score = int(levenshtein(normalized_query, normalized_title) * 100 / longest)
-    printf "%03d:%08d\n", score, $1
+    if (score > 0) {
+        partial = partial_score(to_words($3), normalized_title)
+        if (partial < score) score = partial
+    }
+    printf "%03d:%012d:%08d\n", score, 99999999999 - $2, $1
 }
+END { if (normalized_query == "") exit 2 }
 ' | LC_ALL=C sort)"; then
         return 1
     fi
 
     RANKED_MATCHES=()
-    while IFS=: read -r score index; do
-        [[ -n "$score" && -n "$index" ]] || continue
+    while IFS=: read -r score age index; do
+        [[ -n "$score" && -n "$age" && -n "$index" ]] || continue
         RANKED_MATCHES+=("$((10#$score)):$((10#$index))")
     done <<< "$ranked_rows"
     ((${#RANKED_MATCHES[@]} > 0))
@@ -452,18 +508,27 @@ select_ranked_match() {
 }
 
 add_interactive_title() {
-    local query="$1" top_score selected_index
+    local query="$1" selected_index match hidden
+    local -a close_matches=()
     if ! rank_matches "$query"; then
         warn 'Please enter at least one letter or number.'
         return
     fi
-    top_score="$(match_score "${RANKED_MATCHES[0]}")"
-    if ((top_score > 45)); then
+    for match in "${RANKED_MATCHES[@]}"; do
+        ((${match%%:*} <= MAX_INTERACTIVE_SCORE)) || break
+        close_matches+=("$match")
+    done
+    if ((${#close_matches[@]} == 0)); then
         printf 'No sufficiently close matches found. Please refine the title.\n'
         return
     fi
-    show_matches
-    if ! selected_index="$(select_ranked_match)"; then
+    RANKED_MATCHES=("${close_matches[@]}")
+    show_matches "$MAX_INTERACTIVE_MATCHES"
+    hidden=$((${#RANKED_MATCHES[@]} - MAX_INTERACTIVE_MATCHES))
+    if ((hidden > 0)); then
+        printf '  ...and %d more. Type more of the title to narrow it down.\n' "$hidden"
+    fi
+    if ! selected_index="$(select_ranked_match "$MAX_INTERACTIVE_MATCHES")"; then
         printf 'Selection cancelled.\n'
         return
     fi
@@ -476,12 +541,13 @@ add_interactive_title() {
 
 # Print the candidate indexes of the most recently added movies, newest first.
 # Movies already backdated by this tool sort to the bottom and drop off.
+# awk reads all of its input; head would close the pipe early and make sort complain.
 latest_movie_indexes() {
     local count="$1" index
     for index in "${!CANDIDATE_IDS[@]}"; do
         [[ "${CANDIDATE_TYPES[index]}" == '1' ]] || continue
         printf '%s %s\n' "${CANDIDATE_ADDED[index]}" "$index"
-    done | LC_ALL=C sort -k1,1nr -k2,2n | head -n "$count" | awk '{ print $2 }'
+    done | LC_ALL=C sort -k1,1nr -k2,2n | awk -v count="$count" 'NR <= count { print $2 }'
 }
 
 show_latest_movies() {
@@ -506,7 +572,7 @@ show_latest_movies() {
     done
 
     while true; do
-        read -r -p "Add to queue [1-${#latest[@]}, several like 1 3 5, Enter=none]: " choice || return
+        read -r -p "Add to queue [1-${#latest[@]}, several like 1 3 5, Enter=back]: " choice || return
         [[ -z "$choice" ]] && return
         if [[ "$choice" =~ ^[0-9[:space:]]+$ ]]; then
             local valid=1 pick
@@ -522,10 +588,10 @@ show_latest_movies() {
                         printf 'Added: %s\n' "$(candidate_label "$index")"
                     fi
                 done
-                return
+                continue
             fi
         fi
-        warn "Please enter numbers from 1 to ${#latest[@]}, or press Enter."
+        warn "Please enter numbers from 1 to ${#latest[@]}, or press Enter to go back."
     done
 }
 
@@ -793,14 +859,19 @@ run_single() {
     apply_changes
 }
 
-run_interactive() {
-    local input
+show_interactive_help() {
     printf '\nEnter a movie/series title, or:\n'
     printf '  list [N]      Show the latest %d movies added (or N) and pick any to queue\n' "$DEFAULT_LATEST_COUNT"
     printf '  cur           Show current queue\n'
     printf '  remove N      Remove item N from queue\n'
     printf '  done          Apply changes\n'
-    printf '  quit          Exit without changes\n\n'
+    printf '  quit          Exit without changes\n'
+    printf '  ?             Show these instructions again\n\n'
+}
+
+run_interactive() {
+    local input
+    show_interactive_help
 
     while true; do
         read -r -p 'add> ' input || {
@@ -819,6 +890,9 @@ run_interactive() {
             quit|q)
                 printf 'No changes made.\n'
                 return
+                ;;
+            '?')
+                show_interactive_help
                 ;;
             cur)
                 show_queue

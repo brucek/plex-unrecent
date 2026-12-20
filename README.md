@@ -58,7 +58,7 @@ plex-unrecent godfather
 plex-unrecent "the godfathr"
 ```
 
-The script reads all movie and series candidates read-only, normalizes titles case-insensitively (ignoring punctuation, whitespace, and a leading `The`, `A`, or `An`), then uses normalized Levenshtein distance for modest typos. It displays several close matches with year, content type, and library.
+The script reads all movie and series candidates read-only, normalizes titles case-insensitively (ignoring punctuation, whitespace, and a leading `The`, `A`, or `An`), then matches them by any part of the title (`water drops` finds `Water Drops on Burning Rocks`) and by normalized Levenshtein distance for modest typos. Words may be in any order and the last one may be unfinished. Equal matches list the most recently added first. It displays several close matches with year, content type, and library.
 
 For safety, single-title mode refuses low-confidence or near-tied matches rather than guessing. If it finds one high-confidence match, it shows the final impact and asks for confirmation.
 
@@ -78,11 +78,12 @@ cur           Show current queue
 remove N      Remove item N from queue
 done          Read/expand the selected records and show final summary
 quit          Exit without changes
+?             Show these instructions again
 ```
 
 `list` sorts movies by Plex's added date, newest first, and marks any already
-queued. At its prompt, enter one or more numbers (`1 3 5`) to queue them, or press
-Enter to go back. Movies this tool has already backdated sort to the bottom.
+queued. At its prompt, enter one or more numbers (`1 3 5`) to queue them. It keeps
+asking, so you can add more; press Enter on an empty line to go back. Movies this tool has already backdated sort to the bottom.
 
 ### Editions and multiple versions
 
