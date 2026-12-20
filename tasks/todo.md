@@ -84,3 +84,9 @@ copy kept at `/boot/config/custom/bin/plex-unrecent.before-update-20261214-21040
 The pipe errors only show where SIGPIPE is ignored, so they don't appear over plain
 `ssh monolith '...'`. Reproduce with `trap '' PIPE` first: the old script printed 5321
 error lines for `?` and 2 for `list`; the new one prints none.
+
+Deployed 2026-12-20 from a072c10; both copies on Monolith match SHA-256
+`b7a143ced32b4b86202eed538cea288293edf746a80a31772d83c331a520ee71`. Previous copy kept at
+`/boot/config/custom/bin/plex-unrecent.before-update-20261220-092758`.
+
+Known and unchanged: startup takes about 16 seconds on the live library, before the first prompt.
