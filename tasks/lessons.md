@@ -7,3 +7,5 @@
   `trap '' PIPE`.
 - Search by whole-title edit distance alone misses partial titles. Test search with the
   first words, middle words and a typo, not only full titles.
+- Don't use `$(...)` inside a per-title loop. Each one starts a process, about 2.7 ms on
+  Monolith, which adds up to seconds across the library.

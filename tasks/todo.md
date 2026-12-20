@@ -89,4 +89,12 @@ Deployed 2026-12-20 from a072c10; both copies on Monolith match SHA-256
 `b7a143ced32b4b86202eed538cea288293edf746a80a31772d83c331a520ee71`. Previous copy kept at
 `/boot/config/custom/bin/plex-unrecent.before-update-20261220-092758`.
 
-Known and unchanged: startup takes about 16 seconds on the live library, before the first prompt.
+Startup took about 16 seconds at this point; see the next section.
+
+## Faster launch (2026-12-20)
+
+- [x] Read `{edition-...}` tags inline instead of in a `$(...)` per movie (4,397 processes).
+- [x] Compare old and new on the live library: all 5,321 titles identical, 16.1s to 3.4s.
+- [x] Deploy to Monolith from 8f7bd5a.
+
+Decision (Bruce): don't cache the title list. Newly added movies could be missing.
