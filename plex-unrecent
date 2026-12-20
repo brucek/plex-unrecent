@@ -105,14 +105,6 @@ queue_label() {
     display_title "${QUEUE_TITLES[index]}" "${QUEUE_YEARS[index]}" "${QUEUE_EDITIONS[index]}"
 }
 
-# Pull the {edition-...} tag out of a Plex movie file path, if it has one.
-edition_from_path() {
-    local path="$1"
-    if [[ "$path" =~ \{edition-([^}]+)\} ]]; then
-        printf '%s' "${BASH_REMATCH[1]}"
-    fi
-}
-
 validate_configuration() {
     [[ "$BACKUP_RETENTION" =~ ^[1-9][0-9]*$ ]] || die 'PLEX_UNRECENT_BACKUPS must be a positive integer.'
     command -v docker >/dev/null 2>&1 || die 'docker is required on the Unraid host.'
@@ -219,8 +211,10 @@ parse_candidate_rows() {
         [[ "$id" =~ ^[0-9]+$ ]] || continue
         [[ "$type" == '1' || "$type" == '2' ]] || continue
         [[ "$added" =~ ^-?[0-9]+$ ]] || added=0
-        if [[ "$type" == '1' && -z "$edition" ]]; then
-            edition="$(edition_from_path "$file")"
+        # Matched inline: a $(...) here would start a process per movie and take
+        # most of the launch time on a large library.
+        if [[ "$type" == '1' && -z "$edition" && "$file" =~ \{edition-([^}]+)\} ]]; then
+            edition="${BASH_REMATCH[1]}"
         fi
         CANDIDATE_IDS+=("$id")
         CANDIDATE_TITLES+=("$title")
